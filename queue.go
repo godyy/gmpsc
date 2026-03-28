@@ -1,12 +1,12 @@
-// Package mpsc 提供一个无锁的多生产者、单消费者（MPSC）队列实现。
+// Package gmpsc 提供一个无锁的多生产者、单消费者（MPSC）队列实现。
 //
 // 设计要点：
 // - 链式分段：队列由一条 segment 链组成，每段容量固定，生产者在尾段写满后协助链接下一段；
-// - 位图就绪标记：生产者写入 data[idx] 后，置 ready 位表明该槽可被消费；消费者读取成功后清位；
-// - 顺序保证：通过原子操作的顺序一致性（acquire/release）保证“写数据 -> 置位 -> 读位 -> 读数据”的次序；
-// - 容量上限：cap 限制“在队元素数量”（已占用但尚未被消费），用于限流与丢弃策略；
+// - 位图就绪标记：生产者写入 data[idx] 后置 ready 位表明该槽可被消费；消费者先读位再读 data，避免读到未完成写入的槽；
+// - 顺序保证：依赖原子操作的顺序一致性（SC）保证“写 data -> 置位 -> 读位 -> 读 data”的可见性次序；
+// - 容量上限：cap 限制“在队元素数量”（已占用但尚未被消费/回收），用于限流与丢弃策略；
 // - 复用内存：按元素类型与分段大小共享 sync.Pool，降低分段分配/回收成本；
-// - Go 1.22 兼容：由于 1.22 无 atomic.{Or,And}Uint64，使用 CAS 循环实现位操作。
+// - 回收安全：分段通过 refs/dead 进行引用计数，避免消费者推进 head 后，仍在访问旧段的生产者误用已回收对象。
 package gmpsc
 
 import (
@@ -26,8 +26,12 @@ import (
 type Queue[T any] struct {
 	// cap 为在队元素数量上限；cap<=0 表示不限制。
 	cap int64
-	// size 为当前在队元素数量（入队成功 +1，出队成功 -1）。
+	// size 为“已占用但尚未被消费”的槽数量，用于 cap 限流。
+	// 注意：size 是并发近似值；在高并发下允许短暂偏差，但不会突破 cap 的硬上限。
 	size atomic.Int64
+	// ready 为“已写入且可被消费”的元素数量。
+	// 与 size 的关系：ready <= size；两者差值对应“已占用但 ready 位尚未置位”的槽（生产者写入进行中）。
+	ready atomic.Int64
 	// closed 标记队列是否已关闭。
 	closed atomic.Bool
 	// activeOps 追踪当前正在执行的 Enqueue/Dequeue 操作数，用于 Close 时安全回收。
@@ -40,12 +44,14 @@ type Queue[T any] struct {
 	segPool *sync.Pool
 }
 
-// segment 是队列中的一个固定大小分段（生产者只写、消费者只读）：
+// segment 是队列中的一个固定大小分段：
+// - 生产者仅写 data[idx] 并置位 ready（并发多写）；消费者仅按 r 顺序读取（单读）；
 // - data：保存实际元素。生产者根据 w 的返回 idx 写入 data[idx]；
 // - ready：位图；某位为 1 表示对应 data[idx] 已写入并对消费者可见；
 // - w：写入序号（多生产者并发，原子自增分配 idx）；越界表示该段已写满；
 // - r：读取序号（单消费者递增）；与 ready 位配合保证 FIFO；
 // - next：指向下一段；生产者通过 CAS(nil, 新段) 协助链接；消费者持有 head 逐段前进。
+// - refs/dead：分段回收控制。队列持有 1 个引用；生产者在使用分段前 acquire 增引用，使用后 releaseSeg 归还。
 type segment[T any] struct {
 	next  atomic.Pointer[segment[T]]
 	data  []T
@@ -98,7 +104,7 @@ func ceilPow2(n int) int {
 // NewQueue 创建一个队列。
 //
 // 参数：
-//   - segSize：每个分段的 data 长度；<=0 时使用默认值 256；创建时归一化为不小于 segSize 的 2 的幂；
+//   - segSize：每个分段的 data 长度；<=0 时使用默认值 512；创建时归一化为不小于 segSize 的 2 的幂；
 //   - cap：在队元素数量上限；<0 视为 0；cap<=0 表示不限制。
 func NewQueue[T any](segSize int, cap int) *Queue[T] {
 	if segSize <= 0 {
@@ -142,7 +148,7 @@ func relaxSpin(spins int) {
 //
 // 并发语义：
 // 1) 生产者先通过 tryAcquire 占用“在队配额”；
-// 2) 在当前尾段以 CAS 方式保留写入槽 idx，先写 data[idx]，后置 ready 位；
+// 2) 在当前尾段通过原子自增分配写入槽 idx，先写 data[idx]，后置 ready 位；
 // 3) 段写满时，生产者采用“协助式链接”：任意生产者都可 CAS 将 next 从 nil 链接到新段，并尝试推进 tail；
 // 4) 在极端竞争下，采取轻量 Gosched 让出，降低忙等抖动。
 func (q *Queue[T]) Enqueue(v T) (bool, bool) {
@@ -155,8 +161,7 @@ func (q *Queue[T]) Enqueue(v T) (bool, bool) {
 		return false, false
 	}
 
-	prev, ok := q.tryAcquire()
-	if !ok {
+	if !q.tryAcquire() {
 		return false, false
 	}
 
@@ -185,7 +190,8 @@ func (q *Queue[T]) Enqueue(v T) (bool, bool) {
 			t.data[idx] = v
 			t.setReadyAt(idx)
 			q.releaseSeg(t)
-			return true, prev == 0
+			ready := q.ready.Add(1)
+			return true, ready == 1
 		}
 
 		// 尝试新增分段
@@ -212,12 +218,12 @@ func (q *Queue[T]) Enqueue(v T) (bool, bool) {
 }
 
 // Dequeue 尝试出队一个元素（单消费者）。
-// ok=false 表示当前没有可消费元素（可能队列为空，或尾段对应 idx 尚未写入 ready 标记）。
+// ok=false 表示当前没有可消费元素（可能队列为空，或“下一槽”尚未就绪）。
 //
 // 并发语义：
 // - 消费者先观察 ready 位（LoadUint64），位为 1 才读取 data[idx]；
-// - 读取成功后清 ready 位，递增 r 并调用 release 释放配额；
-// - 当前段读尽则切换到下一段并归还旧段到池。
+// - 读取成功后递增 r，清理 data 槽位的引用（帮助 GC），并减少 size/ready；
+// - ready 位不在逐元素消费路径中清理：r 单调递增使得已消费槽不会被再次检查；ready 位在分段回收（putSeg）时批量复位。
 func (q *Queue[T]) Dequeue() (T, bool) {
 	var zero T
 
@@ -244,7 +250,8 @@ func (q *Queue[T]) Dequeue() (T, bool) {
 			v := h.data[h.r]
 			h.data[h.r] = zero
 			h.r++
-			q.release()
+			q.size.Add(-1)
+			q.ready.Add(-1)
 			return v, true
 		}
 
@@ -282,40 +289,38 @@ func (q *Queue[T]) Close() {
 	}
 
 	q.size.Store(0)
+	q.ready.Store(0)
 }
 
-// Size 返回当前在队元素数量（非负）。
+// Size 返回当前队列大小（非负）。
 // 该值是并发近似值：与 Enqueue/Dequeue 并发时可能存在瞬时偏差，但用于判空/限流是安全的。
-func (q *Queue[T]) Size() int {
-	return int(q.size.Load())
+func (q *Queue[T]) Size() int64 {
+	return q.size.Load()
+}
+
+// Ready 返回当前准备就绪待消费的元素数量。
+func (q *Queue[T]) Ready() int64 {
+	return q.ready.Load()
 }
 
 // Cap 返回配置的在队上限；<=0 表示不限制。
-func (q *Queue[T]) Cap() int {
-	return int(q.cap)
+func (q *Queue[T]) Cap() int64 {
+	return q.cap
 }
 
 // tryAcquire 尝试占用一个“在队配额”。
-// 返回值：
-// - prev：入队前队列大小（仅在 ok=true 时有效）；
-// - ok：是否成功占用配额。
-// 当 cap<=0 时不限制，直接 +1；否则 CAS 递增，达到上限返回 false。
-func (q *Queue[T]) tryAcquire() (int64, bool) {
+// 当 cap<=0 时不限制，直接 +1；否则在达到上限时撤销并返回 false。
+func (q *Queue[T]) tryAcquire() bool {
 	if q.cap <= 0 {
-		n := q.size.Add(1)
-		return n - 1, true
+		q.size.Add(1)
+		return true
 	}
 	n := q.size.Add(1)
 	if n <= q.cap {
-		return n - 1, true
+		return true
 	}
 	q.size.Add(-1)
-	return 0, false
-}
-
-// release 释放一个在队配额（仅在成功出队时调用）。
-func (q *Queue[T]) release() {
-	q.size.Add(-1)
+	return false
 }
 
 // getSeg 从共享池获取一个分段实例（不做字段重置）。

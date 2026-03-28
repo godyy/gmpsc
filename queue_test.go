@@ -15,6 +15,7 @@ func TestQueueBasic(t *testing.T) {
 	prod := 256
 	per := 1000
 	var enqueued atomic.Int64
+	errCh := make(chan error, 1)
 	wg.Add(prod)
 	for i := 0; i < prod; i++ {
 		go func(id int) {
@@ -22,23 +23,180 @@ func TestQueueBasic(t *testing.T) {
 			for j := 0; j < per; j++ {
 				ok, _ := q.Enqueue(id*per + j)
 				if !ok {
-					t.FailNow()
+					select {
+					case errCh <- fmt.Errorf("enqueue failed: id=%d j=%d", id, j):
+					default:
+					}
+					return
 				}
 				enqueued.Add(1)
 			}
 		}(i)
 	}
+	prodDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(prodDone)
+	}()
+
 	got := 0
-	for got < prod*per {
+	for {
+		select {
+		case err := <-errCh:
+			t.Fatal(err)
+		default:
+		}
+
 		_, ok := q.Dequeue()
 		if ok {
 			got++
 			continue
 		}
+
+		select {
+		case <-prodDone:
+			if got == int(enqueued.Load()) {
+				goto done
+			}
+		default:
+		}
+
 		time.Sleep(100 * time.Microsecond)
 	}
+done:
 	if int64(got) != enqueued.Load() {
 		t.Fatalf("got %d want %d", got, enqueued.Load())
+	}
+}
+
+func TestQueueHighConcurrencyIntegrity(t *testing.T) {
+	prod := runtime.GOMAXPROCS(0) * 100
+	if prod < 1 {
+		prod = 1
+	}
+	per := 5000
+	totalInt := prod * per
+	if totalInt < 0 {
+		t.Skip("total too large for this platform")
+	}
+	total := uint64(totalInt)
+	seen := make([]atomic.Uint32, totalInt)
+
+	qn := runtime.GOMAXPROCS(0)
+	if qn < 1 {
+		qn = 1
+	}
+	qn *= 4
+	if qn > 64 {
+		qn = 64
+	}
+	if qn > prod {
+		qn = prod
+	}
+	qs := make([]*Queue[uint64], qn)
+	expected := make([]int, qn)
+	for i := 0; i < qn; i++ {
+		qs[i] = NewQueue[uint64](64, 0)
+	}
+	start := make(chan struct{})
+	errCh := make(chan error, 1)
+
+	var consumers sync.WaitGroup
+	consumers.Add(qn)
+	for qi := 0; qi < qn; qi++ {
+		go func(qid int) {
+			defer consumers.Done()
+			<-start
+			target := expected[qid]
+			consumed := 0
+			for consumed < target {
+				v, ok := qs[qid].Dequeue()
+				if !ok {
+					runtime.Gosched()
+					continue
+				}
+				if v >= total {
+					select {
+					case errCh <- fmt.Errorf("out of range value %d (total=%d)", v, total):
+					default:
+					}
+					return
+				}
+				if !seen[int(v)].CompareAndSwap(0, 1) {
+					select {
+					case errCh <- fmt.Errorf("duplicate value %d", v):
+					default:
+					}
+					return
+				}
+				consumed++
+			}
+		}(qi)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(prod)
+	for i := 0; i < prod; i++ {
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			qid := id % qn
+			base := uint64(id) * uint64(per)
+			for j := 0; j < per; j++ {
+				ok, _ := qs[qid].Enqueue(base + uint64(j))
+				if ok {
+					continue
+				}
+				select {
+				case errCh <- fmt.Errorf("enqueue failed: id=%d j=%d", id, j):
+				default:
+				}
+				return
+			}
+		}(i)
+	}
+	for i := 0; i < prod; i++ {
+		expected[i%qn] += per
+	}
+	close(start)
+
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		consumers.Wait()
+		close(done)
+	}()
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	case <-deadline.C:
+		var sz int64
+		for _, q := range qs {
+			sz += q.Size()
+		}
+		t.Fatalf("timeout: total=%d size_sum=%d", total, sz)
+	case <-done:
+	}
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	default:
+	}
+	for _, q := range qs {
+		if q.Size() != 0 {
+			t.Fatalf("size not zero: %d", q.Size())
+		}
+		_, ok := q.Dequeue()
+		if ok {
+			t.Fatal("unexpected extra item")
+		}
+	}
+	for i := 0; i < totalInt; i++ {
+		if seen[i].Load() != 1 {
+			t.Fatalf("missing value %d", i)
+		}
 	}
 }
 
@@ -292,6 +450,7 @@ func BenchmarkQueueMPSCStressRecycle(b *testing.B) {
 					target := int64(b.N)
 					var next atomic.Int64
 					var produced atomic.Int64
+					var stop atomic.Bool
 					var consumer sync.WaitGroup
 					consumer.Add(1)
 					go func() {
@@ -299,6 +458,9 @@ func BenchmarkQueueMPSCStressRecycle(b *testing.B) {
 						var consumed int64
 						miss := 0
 						for consumed < target {
+							if stop.Load() {
+								return
+							}
 							_, ok := q.Dequeue()
 							if ok {
 								consumed++
@@ -318,6 +480,9 @@ func BenchmarkQueueMPSCStressRecycle(b *testing.B) {
 						go func() {
 							defer wg.Done()
 							for {
+								if stop.Load() {
+									return
+								}
 								i := next.Add(1) - 1
 								if i >= target {
 									return
@@ -328,14 +493,21 @@ func BenchmarkQueueMPSCStressRecycle(b *testing.B) {
 								}
 								ok, _ := q.Enqueue(int(i))
 								if !ok {
-									b.Fatal("enqueue failed")
+									stop.Store(true)
+									return
 								}
 								produced.Add(1)
 							}
 						}()
 					}
 					wg.Wait()
+					if produced.Load() < target {
+						stop.Store(true)
+					}
 					consumer.Wait()
+					if stop.Load() {
+						b.Fatal("enqueue failed")
+					}
 					if produced.Load() != target {
 						b.Fatalf("produced=%d want=%d", produced.Load(), target)
 					}
