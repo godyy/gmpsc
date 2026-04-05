@@ -144,25 +144,24 @@ func relaxSpin(spins int) {
 // Enqueue 尝试入队一个元素（多生产者安全）。
 // 返回值：
 // - ok：是否成功入队（达到 cap 上限则返回 false）；
-// - wasEmpty：入队前队列是否为空（仅当 ok=true 时有意义）。
 //
 // 并发语义：
 // 1) 生产者先通过 tryAcquire 占用“在队配额”；
 // 2) 在当前尾段通过原子自增分配写入槽 idx，先写 data[idx]，后置 ready 位；
 // 3) 段写满时，生产者采用“协助式链接”：任意生产者都可 CAS 将 next 从 nil 链接到新段，并尝试推进 tail；
 // 4) 在极端竞争下，采取轻量 Gosched 让出，降低忙等抖动。
-func (q *Queue[T]) Enqueue(v T) (bool, bool) {
+func (q *Queue[T]) Enqueue(v T) bool {
 	// 增加活动操作数，确保 Close 时安全回收
 	q.activeOps.Add(1)
 	defer q.activeOps.Add(-1)
 
 	// 检查队列是否已关闭
 	if q.closed.Load() {
-		return false, false
+		return false
 	}
 
 	if !q.tryAcquire() {
-		return false, false
+		return false
 	}
 
 	spins := 0
@@ -175,7 +174,7 @@ func (q *Queue[T]) Enqueue(v T) (bool, bool) {
 		t := q.tail.Load()
 		if t == nil {
 			// 队列已关闭时 tail 可能被置为 nil，此时退出
-			return false, false
+			return false
 		}
 
 		// 尝试引用分段
@@ -190,8 +189,8 @@ func (q *Queue[T]) Enqueue(v T) (bool, bool) {
 			t.data[idx] = v
 			t.setReadyAt(idx)
 			q.releaseSeg(t)
-			ready := q.ready.Add(1)
-			return true, ready == 1
+			q.ready.Add(1)
+			return true
 		}
 
 		// 尝试新增分段

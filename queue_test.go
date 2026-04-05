@@ -21,7 +21,7 @@ func TestQueueBasic(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for j := 0; j < per; j++ {
-				ok, _ := q.Enqueue(id*per + j)
+				ok := q.Enqueue(id*per + j)
 				if !ok {
 					select {
 					case errCh <- fmt.Errorf("enqueue failed: id=%d j=%d", id, j):
@@ -143,7 +143,7 @@ func TestQueueHighConcurrencyIntegrity(t *testing.T) {
 			qid := id % qn
 			base := uint64(id) * uint64(per)
 			for j := 0; j < per; j++ {
-				ok, _ := qs[qid].Enqueue(base + uint64(j))
+				ok := qs[qid].Enqueue(base + uint64(j))
 				if ok {
 					continue
 				}
@@ -207,7 +207,7 @@ func TestQueueDropNew(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 10000; i++ {
-			_, _ = q.Enqueue(i)
+			_ = q.Enqueue(i)
 		}
 	}()
 	consumed := 0
@@ -237,29 +237,28 @@ loop:
 
 func TestEnqueueReturnValues(t *testing.T) {
 	q := NewQueue[int](4, 2)
-	ok, wasEmpty := q.Enqueue(1)
-	if !ok || !wasEmpty {
-		t.Fatalf("unexpected %v %v", ok, wasEmpty)
+	if !q.Enqueue(1) {
+		t.Fatal("enqueue failed")
 	}
-	ok, wasEmpty = q.Enqueue(2)
-	if !ok || wasEmpty {
-		t.Fatalf("unexpected %v %v", ok, wasEmpty)
+	if !q.Enqueue(2) {
+		t.Fatal("enqueue failed")
 	}
-	ok, wasEmpty = q.Enqueue(3)
-	if ok || wasEmpty {
-		t.Fatalf("unexpected %v %v", ok, wasEmpty)
+	if q.Enqueue(3) {
+		t.Fatal("expected enqueue to fail due to cap")
 	}
-	_, _ = q.Dequeue()
-	ok, wasEmpty = q.Enqueue(4)
-	if !ok || wasEmpty {
-		t.Fatalf("unexpected %v %v", ok, wasEmpty)
+	_, ok := q.Dequeue()
+	if !ok {
+		t.Fatal("expected dequeue to succeed")
+	}
+	if !q.Enqueue(4) {
+		t.Fatal("expected enqueue to succeed after dequeue")
 	}
 }
 
 func TestOrderAndSegments(t *testing.T) {
 	q := NewQueue[int](4, 0)
 	for i := 0; i < 10; i++ {
-		ok, _ := q.Enqueue(i)
+		ok := q.Enqueue(i)
 		if !ok {
 			t.Fatal("enqueue failed")
 		}
@@ -281,7 +280,7 @@ func TestSizeAndCap(t *testing.T) {
 		t.Fatal("cap mismatch")
 	}
 	for i := 0; i < 5; i++ {
-		ok, _ := q.Enqueue(i)
+		ok := q.Enqueue(i)
 		if !ok {
 			t.Fatal("enqueue failed")
 		}
@@ -302,7 +301,7 @@ func BenchmarkQueueSPSCEnqDeq(b *testing.B) {
 			q := NewQueue[int](segSize, 0)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				ok, _ := q.Enqueue(i)
+				ok := q.Enqueue(i)
 				if !ok {
 					b.Fatal("enqueue failed")
 				}
@@ -334,7 +333,7 @@ func BenchmarkQueueSPSCThroughput(b *testing.B) {
 			}(b.N)
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				ok, _ := q.Enqueue(i)
+				ok := q.Enqueue(i)
 				if !ok {
 					b.Fatal("enqueue failed")
 				}
@@ -392,7 +391,7 @@ func BenchmarkQueueMPSCThroughput(b *testing.B) {
 						go func(count int) {
 							defer wg.Done()
 							for j := 0; j < count; j++ {
-								ok, _ := q.Enqueue(j)
+								ok := q.Enqueue(j)
 								if !ok {
 									failed.Store(true)
 									b.Log("failed")
@@ -424,7 +423,7 @@ func BenchmarkQueueDrop(b *testing.B) {
 					drops := 0
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
-						ok, _ := q.Enqueue(i)
+						ok := q.Enqueue(i)
 						if !ok {
 							drops++
 						}
@@ -491,7 +490,7 @@ func BenchmarkQueueMPSCStressRecycle(b *testing.B) {
 									runtime.Gosched()
 									runtime.Gosched()
 								}
-								ok, _ := q.Enqueue(int(i))
+								ok := q.Enqueue(int(i))
 								if !ok {
 									stop.Store(true)
 									return
@@ -524,7 +523,7 @@ func TestQueueClose(t *testing.T) {
 	q := NewQueue[int](8, 0)
 
 	for i := 0; i < 20; i++ {
-		ok, _ := q.Enqueue(i)
+		ok := q.Enqueue(i)
 		if !ok {
 			t.Fatalf("expected true, got false on enqueue %d", i)
 		}
@@ -550,7 +549,7 @@ func TestQueueClose(t *testing.T) {
 	}
 
 	// Ensure Enqueue fails
-	ok, _ := q.Enqueue(99)
+	ok := q.Enqueue(99)
 	if ok {
 		t.Fatalf("expected false on Enqueue after Close")
 	}
@@ -689,7 +688,7 @@ func BenchmarkQueueMPSCWithCap(b *testing.B) {
 								go func(count int) {
 									defer wg.Done()
 									for j := 0; j < count; j++ {
-										ok, _ := q.Enqueue(j)
+										ok := q.Enqueue(j)
 										if ok {
 											produced.Add(1)
 										}
@@ -806,7 +805,7 @@ func BenchmarkDequeueHotPath(b *testing.B) {
 			b.ReportAllocs()
 			q := NewQueue[int](segSize, 0)
 			for i := 0; i < b.N; i++ {
-				ok, _ := q.Enqueue(i)
+				ok := q.Enqueue(i)
 				if !ok {
 					b.Fatal("enqueue failed")
 				}
